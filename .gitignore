@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+agente_estado.json
+registros/
+*.db
+token_nube.txt
