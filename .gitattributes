@@ -1,0 +1,3 @@
+# Scripts y servicios de la Raspberry: siempre con saltos de linea de Linux (LF)
+*.sh text eol=lf
+*.service text eol=lf

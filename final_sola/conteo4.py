@@ -38,7 +38,8 @@
 #             registros/conteo_AAAA-MM-DD.csv con UNA fila por cámara y por minuto
 #             (vehículos que pasaron, por categoría, y cuántos había en imagen). Se escribe
 #             una vez por minuto desde un hilo aparte: casi nada de CPU ni de tarjeta SD.
-#   [Pi 4]    - HILOS_NCNN = 3: YOLO usa 3 núcleos y deja 1 para cámaras/ventana. Se fija al
+#   [Pi 4]    - TRABAJADORES = 3: 3 redes NCNN de 1 hilo en paralelo (ver la constante);
+#               deja 1 núcleo para cámaras/ventana. (HILOS_NCNN solo si TRABAJADORES = 1.) Se fija al
 #               CARGAR el modelo (cambiarlo después lo hace ~4x más lento).
 #             - FPS_MAX_POR_CAMARA: tope opcional de análisis/s (menos CPU y temperatura).
 #             - [ESTADO] muestra la temperatura de la CPU y avisa si pasa de 80 °C.
@@ -102,10 +103,10 @@ CARPETA = os.path.dirname(os.path.abspath(__file__))
 # Por defecto: las 4 cámaras simuladas por camfalsa4.py en la laptop 192.168.1.33.
 # Si la IP de tu laptop cambia, corrígela aquí (o pasa las cámaras por la consola).
 CAMARAS = [
-    ("Cam1", "192.168.1.33:8080"),
-    ("Cam2", "192.168.1.33:8081"),
-    ("Cam3", "192.168.1.33:8082"),
-    ("Cam4", "192.168.1.33:8083"),
+    ("Cam1", "10.100.150.60:8080"),
+    ("Cam2", "10.100.150.60:8081"),
+    ("Cam3", "10.100.150.60:8082"),
+    ("Cam4", "10.100.150.60:8083"),
 ]
 MAX_CAMARAS = 4
 
@@ -137,10 +138,21 @@ AJUSTES_TRACKER = {
 }
 
 # Rendimiento (Raspberry Pi 4)
-HILOS_NCNN = 3             # núcleos para YOLO. 3 deja 1 núcleo libre para leer las 4 cámaras,
+TRABAJADORES = 3           # [Pi 4] YOLO en paralelo: 3 hilos, cada uno con SU red NCNN de 1 hilo y
+                           # un grupo fijo de cámaras. Medido (estrés): una red de 3 hilos se hunde
+                           # en cuanto algo más usa la CPU (en cada capa los hilos se esperan entre
+                           # sí: 40 -> 3 inf/s) y 3 redes de 1 hilo no (y rinden ~2x más). Deja 1
+                           # núcleo para leer cámaras, red y semáforo. 1 = como antes (una red de
+                           # HILOS_NCNN hilos). Solo con MOTOR = "ncnn".
+HILOS_NCNN = 3             # núcleos para YOLO SOLO si TRABAJADORES = 1 (con más, cada red usa 1).
                            # la ventana y el CSV. Con 4 YOLO va algo más rápido
                            # pero todo lo demás se traba. Prueba 3 vs 4 mirando "inf/s" en
                            # [ESTADO]. Se fija AL CARGAR el modelo (NCNN no deja cambiarlo luego).
+MOTOR = "ncnn"             # "ncnn" = YOLO directo con ncnn (motor_ncnn.py): ~1.7-2x más rápido
+                           # y mismas detecciones. "ultralytics" = model.predict() (lo de antes).
+                           # Si "ncnn" falla al cargar, se usa Ultralytics solo.
+ENTRADA_RECTANGULAR = True # (motor "ncnn") cuadro 16:9 -> 320x192 en vez de 320x320: ~40 % menos
+                           # cálculo. False = cuadrada, idéntico a Ultralytics.
 HILOS_OPENCV = 1           # OpenCV solo decodifica/redimensiona/dibuja frames pequeños
 HILOS_TORCH = 1            # torch solo hace el pre/post-proceso (NMS): no necesita más
 FPS_MAX_POR_CAMARA = 0     # 0 = sin límite. Ej. 2 = cada cámara se analiza máx. 2 veces/s:
@@ -271,16 +283,33 @@ class Detector:
             torch.set_num_threads(HILOS_TORCH)
         except Exception:
             pass
-        _fijar_hilos_ncnn(HILOS_NCNN)
-        from ultralytics import YOLO
-
         self.ruta = _resolver_modelo(RUTA_MODELO)
         self.imgsz = _imgsz_del_modelo(self.ruta)
         print(f"[MODELO] {self.ruta} | imgsz={self.imgsz}")
-        self.model = YOLO(self.ruta, task="detect")
-        # En Ultralytics nuevo cada lectura de model.names antes de predecir recarga el
-        # modelo: se lee UNA vez.
-        nombres = {int(i): n for i, n in self.model.names.items()}
+        self.motor = None
+        self.model = None
+        nombres = None
+        if MOTOR == "ncnn" and os.path.isdir(self.ruta):
+            try:
+                from motor_ncnn import MotorNCNN, nombres_de_metadata
+                nombres = nombres_de_metadata(self.ruta)
+                hilos = 1 if TRABAJADORES > 1 else HILOS_NCNN
+                self.motor = MotorNCNN(self.ruta, self.imgsz, hilos, nc=len(nombres) or None,
+                                       rectangular=ENTRADA_RECTANGULAR)
+                print(f"[MODELO] Motor NCNN directo, {hilos} hilo(s) por red, entrada "
+                      f"{'rectangular (16:9 -> 320x192)' if self.motor.rectangular else 'cuadrada'}")
+            except Exception as e:
+                print(f"[MODELO] No pude usar el motor NCNN directo ({type(e).__name__}: {e}). "
+                      f"Uso Ultralytics.")
+                self.motor, nombres = None, None
+        if self.motor is None:
+            _fijar_hilos_ncnn(HILOS_NCNN)
+            from ultralytics import YOLO
+            self.model = YOLO(self.ruta, task="detect")
+            # En Ultralytics nuevo cada lectura de model.names antes de predecir recarga el
+            # modelo: se lee UNA vez.
+            nombres = self.model.names
+        nombres = {int(i): n for i, n in nombres.items()}
         self.cat_de_id = {i: CLASE_A_CAT[n] for i, n in nombres.items() if n in CLASE_A_CAT}
         self.clases = sorted(self.cat_de_id)
         if not self.clases:
@@ -295,12 +324,27 @@ class Detector:
         self.conf_min = CONF_SEGUIMIENTO if ASIGNAR_ID else CONF
         if CALENTAR_MODELO:
             t0 = time.time()
-            ficticia = np.zeros((self.imgsz, self.imgsz, 3), dtype=np.uint8)
-            for _ in range(3):
-                self.predecir(ficticia)
+            for alto in (self.imgsz, self.imgsz * 9 // 16):     # cuadrada y 16:9 (cámaras)
+                ficticia = np.zeros((alto, self.imgsz, 3), dtype=np.uint8)
+                for _ in range(3):
+                    self.predecir(ficticia)
             print(f"[MODELO] Calentamiento listo ({time.time() - t0:.1f} s)")
 
+    def clonar(self):
+        """Otro detector igual con su PROPIA red NCNN (para un trabajador en paralelo)."""
+        import copy
+        from motor_ncnn import MotorNCNN
+        otro = copy.copy(self)
+        otro.motor = MotorNCNN(self.ruta, self.imgsz, self.motor.hilos, nc=self.motor.nc,
+                               rectangular=ENTRADA_RECTANGULAR)
+        for alto in (self.imgsz, self.imgsz * 9 // 16):     # calentar (cuadrada y 16:9)
+            otro.predecir(np.zeros((alto, self.imgsz, 3), dtype=np.uint8))
+        return otro
+
     def predecir(self, img):
+        if self.motor is not None:
+            return self.motor.predecir(img, self.conf_min, IOU_NMS, MAX_DET, self.clases,
+                                       AGNOSTIC_NMS)
         return self.model.predict(img, conf=self.conf_min, imgsz=self.imgsz, max_det=MAX_DET,
                                   iou=IOU_NMS, agnostic_nms=AGNOSTIC_NMS, classes=self.clases,
                                   verbose=False)[0]
@@ -728,7 +772,8 @@ class Publicador:
     """
 
     def __init__(self):
-        self._rl, self._datos = [], []
+        self._rl, self._datos, self._det = [], [], []
+        self._analisis = []          # fn(idx_cam, t_cap, ancho, alto, cajas) tras CADA análisis
         self.cola_rl = queue.Queue(maxsize=1)
 
     def suscribir_rl(self, fn):
@@ -736,6 +781,24 @@ class Publicador:
 
     def suscribir_datos(self, fn):
         self._datos.append(fn)
+
+    def suscribir_det(self, fn):
+        self._det.append(fn)
+
+    def suscribir_analisis(self, fn):
+        """fn(idx_cam, t_cap, ancho, alto, cajas) tras CADA análisis de YOLO (hilo de detección:
+        debe ser rápido). La usa rl_conteos.py para contar vehículos por zona para el semáforo."""
+        self._analisis.append(fn)
+
+    def publicar_analisis(self, idx_cam, t_cap, frame, cajas):
+        alto, ancho = frame.shape[:2]
+        for fn in self._analisis:
+            try:                     # un error del enlace con el semáforo NUNCA detiene el conteo
+                fn(idx_cam, t_cap, ancho, alto, cajas)
+            except Exception as e:
+                if not getattr(self, "_aviso_analisis", False):
+                    self._aviso_analisis = True
+                    print(f"[RL] Error al contar para el semáforo (sigo contando): {type(e).__name__}: {e}")
 
     @staticmethod
     def orden_estado(camaras):
@@ -1007,68 +1070,129 @@ def _log_estado(camaras, fps_det):
     print(linea, flush=True)
 
 
-def hilo_deteccion(det, camaras, pub, detener, mostrar, estado):
+def _analizar_y_publicar(cam, k_cam, det, frame, pub, mostrar, estado):
+    r = cam.analizar(det, frame)
+    # hora de llegada del cuadro (las fuentes viejas no la guardan: el recién tomado es el actual)
+    t_cap = getattr(cam.fuente, "t_tomado", 0) or time.time()
+    if pub._analisis:                      # [RL] conteo por zona para el semáforo
+        pub.publicar_analisis(k_cam, t_cap, frame, r["cajas"])
+    if getattr(pub, "det_activo", False):  # [VIDEO v2] algún destino quiere video
+        pub.publicar_det(k_cam, cam.ver, t_cap, frame, r["cajas"])
+    if mostrar or estado.get("video_remoto"):   # ventana local
+        cam.n += 1
+        cam.salida = (cam.n, frame, r)
+
+
+def _trabajador(det, camaras, pub, detener, mostrar, estado, cuenta, w, gen):
+    """Toma por turnos la siguiente cámara LIBRE que tenga un cuadro nuevo (reparto parejo
+    aunque haya más cámaras que trabajadores). Cada cámara tiene un candado: su tracker lo
+    usa un solo hilo a la vez y sus cuadros se analizan en orden. Con su propia red NCNN de 1
+    hilo, un trabajador no espera a los demás (ver TRABAJADORES)."""
     n = len(camaras)
-    i = 0
+    i = w % n
     vacias = 0
-    t_pub = t_log = t_fps = time.time()
-    n_inf = 0
-    fps_det = None                     # inferencias REALES por segundo (todas las cámaras)
+    mi_gen = gen[0]
     periodo_min = 1.0 / FPS_MAX_POR_CAMARA if FPS_MAX_POR_CAMARA else 0.0
+    try:
+        while not detener.is_set():
+            if gen[0] != mi_gen:                       # tecla r: lo hace el coordinador
+                mi_gen = gen[0]
+            k_cam, cam = i, camaras[i]
+            i = (i + 1) % n
+            frame = None
+            if cam._candado.acquire(blocking=False):  # otro trabajador la está analizando: siguiente
+                try:
+                    if not (periodo_min and cam._t_ult and time.time() - cam._t_ult < periodo_min):
+                        frame, cam.ver = cam.fuente.tomar(cam.ver)
+                    if frame is None:
+                        # cámara caída: sus conteos vuelven a 0 tras TIEMPO_SIN_FRAMES
+                        if ((cam.resultado["total"] or cam.salida is not None)
+                                and time.time() - cam.fuente.ultimo_frame > TIEMPO_SIN_FRAMES):
+                            cam.resultado = _vacio()
+                            cam.salida = None
+                            cam.fps = 0.0
+                            cam._t_ult = None
+                    else:
+                        _analizar_y_publicar(cam, k_cam, det, frame, pub, mostrar, estado)
+                        cuenta[w] += 1
+                finally:
+                    cam._candado.release()
+            camaras[i].fuente.pedir()                  # [PREFETCH] la siguiente se prepara
+            if frame is None:
+                vacias += 1
+                if vacias >= n:
+                    vacias = 0
+                    # ninguna cámara tiene cuadro nuevo: pausa corta; si todas están caídas,
+                    # pausa larga (no gastar CPU girando mientras se reconectan)
+                    if not any(c.fuente.conectada for c in camaras):
+                        time.sleep(0.1)
+                    else:
+                        time.sleep(0.01 if periodo_min else 0.005)
+            else:
+                vacias = 0
+    except Exception:
+        print(f"[ERROR] Falló el hilo de detección {w + 1}:")
+        traceback.print_exc()
+        detener.set()
+
+
+def hilo_deteccion(det, camaras, pub, detener, mostrar, estado):
+    """Coordina: lanza los trabajadores (TRABAJADORES, cada uno con un grupo fijo de cámaras y
+    su propia red) y se encarga de publicar los datos y el log aunque no lleguen cuadros."""
+    n = len(camaras)
+    w_total = max(1, min(TRABAJADORES, n)) if getattr(det, "motor", None) is not None else 1
+    dets = [det]
+    for _ in range(w_total - 1):
+        try:
+            dets.append(det.clonar())
+        except Exception as e:                         # sin RAM, etc.: los que se pudieron
+            print(f"[MODELO] No pude crear otro trabajador ({type(e).__name__}: {e}). Sigo con {len(dets)}.")
+            break
+    w_total = len(dets)
     for c in camaras:
+        c._candado = threading.Lock()
         c.fuente.pedir()
+    if w_total > 1:
+        print(f"[MODELO] {w_total} trabajadores en paralelo (red NCNN de 1 hilo cada uno; "
+              f"toman la siguiente cámara libre)")
+    cuenta = [0] * w_total
+    gen = [0]
+    hilos = [threading.Thread(target=_trabajador, name=f"deteccion-{w + 1}", daemon=True,
+                              args=(dets[w], camaras, pub, detener, mostrar, estado, cuenta, w, gen))
+             for w in range(w_total)]
+    for h in hilos:
+        h.start()
+    t_pub = t_log = t_fps = time.time()
+    hechas = 0
+    fps_det = None                     # inferencias REALES por segundo (todas las cámaras)
     try:
         while not detener.is_set():
             if _PEDIR_REINICIO.is_set():
                 _PEDIR_REINICIO.clear()
                 for c in camaras:
-                    c.reiniciar()
+                    with c._candado:                   # nunca a mitad de un análisis
+                        c.reiniciar()
+                gen[0] += 1
                 print("[ID] Numeración reiniciada en todas las cámaras.")
-
-            cam = camaras[i]
-            i = (i + 1) % n
-            if periodo_min and cam._t_ult and time.time() - cam._t_ult < periodo_min:
-                frame = None                           # [FPS_MAX] aún no le toca
-            else:
-                frame, cam.ver = cam.fuente.tomar(cam.ver)
-            camaras[i].fuente.pedir()                  # [PREFETCH] la siguiente se prepara
-
-            if frame is None:
-                # cámara caída: sus conteos vuelven a 0 tras TIEMPO_SIN_FRAMES
-                if ((cam.resultado["total"] or cam.salida is not None)
-                        and time.time() - cam.fuente.ultimo_frame > TIEMPO_SIN_FRAMES):
-                    cam.resultado = _vacio()
-                    cam.salida = None
-                    cam.fps = 0.0
-                    cam._t_ult = None
-                vacias += 1
-                if vacias >= n:
-                    vacias = 0
-                    time.sleep(0.01 if periodo_min else 0.005)
-            else:
-                vacias = 0
-                r = cam.analizar(det, frame)
-                n_inf += 1
-                if mostrar:                            # solo la ventana local usa el frame
-                    cam.n += 1
-                    cam.salida = (cam.n, frame, r)
-
-            # Publicación y log corren aunque no lleguen frames (así se nota si todo se cae)
             ahora = time.time()
             if ahora - t_fps >= 2.0:
-                fps_det = n_inf / (ahora - t_fps)
+                total = sum(cuenta)
+                fps_det = (total - hechas) / (ahora - t_fps)
                 estado["fps_det"] = fps_det
-                t_fps, n_inf = ahora, 0
+                t_fps, hechas = ahora, total
             if ahora - t_pub >= INTERVALO_RL:
                 pub.publicar(camaras, fps_det)
                 t_pub = ahora
             if ahora - t_log >= INTERVALO_LOG:
                 _log_estado(camaras, fps_det)
                 t_log = ahora
+            detener.wait(0.05)
     except Exception:
         print("[ERROR] Falló el hilo de detección:")
         traceback.print_exc()
         detener.set()
+    for h in hilos:
+        h.join(timeout=3)
 
 
 # =============================================================================
@@ -1142,6 +1266,9 @@ def main():
     else:
         print("[CSV] Desactivado (--sin-csv o GUARDAR_CSV = False).")
 
+    import rl_conteos                   # enlace con el semáforo (RL): rl_zonas.json
+    enlace_rl = rl_conteos.crear(camaras, pub)
+
     detener = threading.Event()
     estado = {"fps_det": None}
     h = threading.Thread(target=hilo_deteccion,
@@ -1151,7 +1278,7 @@ def main():
     try:
         if mostrar:
             try:
-                mostrar_mosaico(camaras, detener, estado, lado)
+                mostrar_mosaico(camaras, detener, estado, lado, pub)
             except cv2.error as e:
                 # p. ej. opencv-python-headless instalado: no puede abrir ventanas
                 print(f"[AVISO] No pude abrir la ventana ({str(e).strip()[:120]}). Sigo SIN video.")
@@ -1164,6 +1291,8 @@ def main():
         print("\n[INFO] Detenido por el usuario.")
     finally:
         detener.set()
+        if enlace_rl is not None:
+            enlace_rl.detener()
         h.join(timeout=3)
         if registro is not None:
             registro.cerrar()
@@ -1239,7 +1368,10 @@ class Mosaico:
         return cambio
 
 
-def mostrar_mosaico(camaras, detener, estado, lado):
+TITULO_SEMAFORO = "Semaforo (RL)"
+
+
+def mostrar_mosaico(camaras, detener, estado, lado, pub=None):
     titulo = "conteo4 (q = salir, r = reiniciar IDs)"
     cv2.namedWindow(titulo, cv2.WINDOW_AUTOSIZE)
     print("[PANTALLA] Esperando el primer video...")
@@ -1247,9 +1379,21 @@ def mostrar_mosaico(camaras, detener, estado, lado):
     periodo = 1.0 / FPS_MAX_PANTALLA
     t_ult = 0.0
     pendiente = False
+    n_sem, t_sem, error_sem = None, 0.0, False      # [RL] ventana del semáforo
     while not detener.is_set():
         pendiente = mosaico.actualizar(estado.get("fps_det")) or pendiente
         ahora = time.time()
+        # [RL] estado del semáforo (rl_zonas.json: "interfaz": true). Se redibuja al cambiar
+        # (~1/s) y cada 1 s aunque no cambie, para que se note si deja de llegar.
+        sem = getattr(pub, "semaforo", None) if pub is not None else None
+        if sem is not None and not error_sem and (sem.get("n") != n_sem or ahora - t_sem >= 1.0):
+            n_sem, t_sem = sem.get("n"), ahora
+            try:
+                import rl_conteos
+                cv2.imshow(TITULO_SEMAFORO, rl_conteos.dibujar_panel(sem))
+            except Exception as e:                  # nunca tumbar la ventana del conteo
+                error_sem = True
+                print(f"[RL] No pude dibujar el semáforo: {type(e).__name__}: {e}")
         if pendiente and ahora - t_ult >= periodo:
             lienzo = mosaico.lienzo
             vista = lienzo if ESCALA_VENTANA == 1.0 else cv2.resize(

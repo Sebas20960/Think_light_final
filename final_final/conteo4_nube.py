@@ -43,7 +43,7 @@ def _token_guardado():
 
 NUBE_TOKEN = _token_guardado()                       # el PI_TOKEN que te mostró instalar_aws.sh
 # Laptop con el programa de escritorio (laptop/interfaz), en la misma red. Sin puerto usa 8000.
-LAPTOP_URL = "192.168.1.33:8000"                     # IP de tu laptop (la muestra el programa en "Conexión"); "" = desactivado
+LAPTOP_URL = "10.100.151.73:8000"                     # IP de tu laptop (la muestra el programa en "Conexión"); "" = desactivado
 LAPTOP_TOKEN = "cambia-esto"
 
 # Tope de cuadros de video por segundo POR CÁMARA y por destino (el receptor puede pedir menos).
@@ -122,8 +122,11 @@ def main():
     for nombre, url, _, fps in destinos:
         print(f"[{nombre}] Destino: {url} | video máx. {fps:g} cuadros/s por cámara")
 
+    import rl_conteos
+
     def extension(camaras, pub, detener, estado, lado):
-        return EnvioDestinos(destinos, camaras, pub) if destinos else None
+        envio = EnvioDestinos(destinos, camaras, pub) if destinos else None
+        return rl_conteos.Extensiones(envio, rl_conteos.crear(camaras, pub))   # + semáforo (RL)
 
     conteo4.main(extension=extension)
 

@@ -4,3 +4,5 @@ agente_estado.json
 registros/
 *.db
 token_nube.txt
+*.antes_paralelo
+*.log

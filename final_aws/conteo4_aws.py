@@ -108,8 +108,11 @@ def main():
     else:
         print("[AVISO] NUBE_URL vacío: corre como conteo4 normal, sin enviar nada.")
 
+    import rl_conteos
+
     def extension(camaras, pub, detener, estado, lado):
-        return EnvioDestinos([("NUBE", nube, token, fps)], camaras, pub) if nube else None
+        envio = EnvioDestinos([("NUBE", nube, token, fps)], camaras, pub) if nube else None
+        return rl_conteos.Extensiones(envio, rl_conteos.crear(camaras, pub))   # + semáforo (RL)
 
     conteo4.main(extension=extension)
 

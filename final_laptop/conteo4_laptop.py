@@ -24,7 +24,7 @@ import sys
 # Laptop con el programa de escritorio (laptop/interfaz), en la misma red.
 # Acepta "1.2.3.4", "1.2.3.4:8000" o "ws://.../ws/pi". Sin puerto usa 8000.
 # La IP actual de la laptop la muestra el programa en la pestaña "Conexión".
-LAPTOP_URL = "192.168.1.33:8000"
+LAPTOP_URL = " 10.100.150.60:8000"
 LAPTOP_TOKEN = "cambia-esto"         # el mismo token que tiene el programa (pestaña Conexión)
 
 # Tope de cuadros de video por segundo POR CÁMARA (el programa puede pedir menos).
@@ -87,8 +87,11 @@ def main():
     else:
         print("[AVISO] LAPTOP_URL vacío: corre como conteo4 normal (sin enviar nada).")
 
+    import rl_conteos
+
     def extension(camaras, pub, detener, estado, lado):
-        return EnvioDestinos([("LAPTOP", laptop, token, fps)], camaras, pub) if laptop else None
+        envio = EnvioDestinos([("LAPTOP", laptop, token, fps)], camaras, pub) if laptop else None
+        return rl_conteos.Extensiones(envio, rl_conteos.crear(camaras, pub))   # + semáforo (RL)
 
     conteo4.main(extension=extension)
 
